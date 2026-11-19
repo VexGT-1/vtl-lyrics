@@ -776,8 +776,7 @@ static void pollChanges(void) {
 }
 
 static void startPolling(void) {
-    static NSTimer *timer;
-    timer = [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *t) { pollChanges(); }];
+    [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *t) { pollChanges(); }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { pollChanges(); }];
     pollChanges();
