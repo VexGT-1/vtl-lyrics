@@ -25,6 +25,7 @@
 // on to the next source - the real BiniLyrics included - untouched.
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <malloc/malloc.h>
@@ -648,6 +649,7 @@ static void showBadge(int attemptsLeft, NSString *text) {
 // every track ask the sources again once per run. Offline the cache is the only lyrics there are, so
 // it is wiped only when the device has a network route (a local check, no request). Returns the
 // removed paths, relative to the app's home folder.
+static BOOL wipedOnline;
 static NSArray<NSString *> *wipeModLyricsCache(void) {
     NSMutableArray<NSString *> *removed = [NSMutableArray array];
     struct sockaddr_in zero = { .sin_len = sizeof(zero), .sin_family = AF_INET };
@@ -657,6 +659,7 @@ static NSArray<NSString *> *wipeModLyricsCache(void) {
         && (flags & kSCNetworkReachabilityFlagsReachable)
         && !(flags & kSCNetworkReachabilityFlagsConnectionRequired);
     if (reach) CFRelease(reach);
+    wipedOnline = online;
     if (!online) return removed;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *home = NSHomeDirectory();
@@ -666,7 +669,8 @@ static NSArray<NSString *> *wipeModLyricsCache(void) {
         NSString *rel;
         while ((rel = [e nextObject])) {
             if (e.level > 4) { [e skipDescendants]; continue; }
-            if ([rel.lastPathComponent rangeOfString:@"lyricscache" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+            // Any file or folder with "lyric" in its name, so a renamed cache in a new Chroma build is still found.
+            if ([rel.lastPathComponent rangeOfString:@"lyric" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
             if ([fm removeItemAtPath:[root stringByAppendingPathComponent:rel] error:nil]) {
                 [removed addObject:[sub stringByAppendingPathComponent:rel]];
             }
@@ -674,6 +678,109 @@ static NSArray<NSString *> *wipeModLyricsCache(void) {
         }
     }
     return removed;
+}
+
+#pragma mark - live lyrics caches + new uploads
+
+// Every SGDiskCache the mod opens with "lyric" in its name, found by hooking
+// +[SGDiskCache cacheNamed:byteCap:maxAge:] (no per-build offsets). Kept so they can be cleared
+// when a VTL upload changes while the app is open.
+static NSHashTable *gLyricCaches;   // weak, main queue only
+static BOOL gStartOnline;
+static IMP orig_cacheNamed;
+
+static void clearCache(id cache) {
+    if (cache && [cache respondsToSelector:@selector(clear)]) {
+        ((void (*)(id, SEL))objc_msgSend)(cache, @selector(clear));
+    }
+}
+
+static void noteCache(id name, id cache) {
+    if (!cache || ![name isKindOfClass:NSString.class]) return;
+    if ([(NSString *)name rangeOfString:@"lyric" options:NSCaseInsensitiveSearch].location == NSNotFound) return;
+    dispatch_block_t keep = ^{
+        static BOOL clearedAtStart;
+        [gLyricCaches addObject:cache];
+        // The disk wipe ran before this cache opened; clear it once more in case it was filled
+        // from memory. Online only, same rule as the wipe.
+        if (gStartOnline && !clearedAtStart) { clearedAtStart = YES; clearCache(cache); }
+    };
+    if (NSThread.isMainThread) keep(); else dispatch_async(dispatch_get_main_queue(), keep);
+}
+
+// One replacement per argument type pair seen in Chroma builds (byteCap / maxAge).
+#define VTL_CACHE_HOOK(NAME, T1, T2)     static id NAME(id self, SEL _cmd, id name, T1 cap, T2 age) {         id cache = ((id (*)(id, SEL, id, T1, T2))orig_cacheNamed)(self, _cmd, name, cap, age);         noteCache(name, cache);         return cache;     }
+VTL_CACHE_HOOK(hookCache_oo, id, id)
+VTL_CACHE_HOOK(hookCache_Qd, unsigned long long, double)
+VTL_CACHE_HOOK(hookCache_QQ, unsigned long long, unsigned long long)
+VTL_CACHE_HOOK(hookCache_qq, long long, long long)
+VTL_CACHE_HOOK(hookCache_oq, id, long long)
+VTL_CACHE_HOOK(hookCache_qd, long long, double)
+
+static void hookDiskCache(void) {
+    Class cls = objc_getClass("SGDiskCache");
+    if (!cls) { vtlPing(@"diskcache-no-class"); return; }
+    Method m = class_getClassMethod(cls, @selector(cacheNamed:byteCap:maxAge:));
+    if (!m) { vtlPing(@"diskcache-no-method"); return; }
+    const char *types = method_getTypeEncoding(m);
+    static const struct { const char *types; IMP imp; } kinds[] = {
+        { "@40@0:8@16@24@32", (IMP)hookCache_oo },
+        { "@40@0:8@16Q24d32", (IMP)hookCache_Qd },
+        { "@40@0:8@16Q24Q32", (IMP)hookCache_QQ },
+        { "@40@0:8@16q24q32", (IMP)hookCache_qq },
+        { "@40@0:8@16@24q32", (IMP)hookCache_oq },
+        { "@40@0:8@16q24d32", (IMP)hookCache_qd },
+    };
+    for (size_t i = 0; types && i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        if (strcmp(types, kinds[i].types) == 0) { orig_cacheNamed = method_setImplementation(m, kinds[i].imp); return; }
+    }
+    // Unknown signature: leave it alone, the startup disk wipe still runs.
+    vtlPing([@"diskcache-types:" stringByAppendingString:types ? @(types) : @"?"]);
+}
+
+// Every 30 s while the app is in front, asks the worker which VTL tracks were uploaded or removed
+// since the last check. A changed track is forgotten here and the mod's lyrics caches are cleared,
+// so the next time that song's lyrics load, every source is asked again and the new upload shows.
+static long long gChangesSince;
+static BOOL gPolling;
+
+static void pollChanges(void) {
+    if (gPolling || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    NSString *key = apiKey();
+    if (!key.length) return;
+    gPolling = YES;
+    NSString *url = [NSString stringWithFormat:@"%@changes?since=%lld", kVTLBase, gChangesSince];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    [req setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
+    [[apiSession() dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        NSDictionary *body = (!error && status == 200 && data) ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gPolling = NO;
+            if (![body isKindOfClass:NSDictionary.class]) return;
+            NSNumber *now = body[@"now"];
+            NSArray *ids = body[@"ids"];
+            BOOL first = gChangesSince == 0;
+            if ([now isKindOfClass:NSNumber.class]) gChangesSince = now.longLongValue;
+            // The first answer only sets the clock: everything was already wiped at launch.
+            if (first || ![ids isKindOfClass:NSArray.class] || !ids.count) return;
+            for (id tid in ids) {
+                if (![tid isKindOfClass:NSString.class]) continue;
+                [sg_has removeObjectForKey:tid];
+                @synchronized (sg_ttml) { [sg_ttml removeObjectForKey:tid]; }
+            }
+            for (id cache in gLyricCaches.allObjects) clearCache(cache);
+            showBadge(3, ids.count == 1 ? @"VTL: new lyrics ready" : [NSString stringWithFormat:@"VTL: %lu new lyrics ready", (unsigned long)ids.count]);
+        });
+    }] resume];
+}
+
+static void startPolling(void) {
+    static NSTimer *timer;
+    timer = [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *t) { pollChanges(); }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { pollChanges(); }];
+    pollChanges();
 }
 
 // Diagnostic: tells the worker what the wipe removed (shows in its logs as a 404 on /lyrics/online).
@@ -688,7 +795,12 @@ static void reportWipe(NSArray<NSString *> *removed) {
 %ctor {
     sg_has = [NSMutableDictionary dictionary];
     sg_ttml = [NSMutableDictionary dictionary];
-    reportWipe(wipeModLyricsCache());
+    gLyricCaches = [NSHashTable weakObjectsHashTable];
+    NSArray<NSString *> *wiped = wipeModLyricsCache();
+    gStartOnline = wipedOnline;
+    reportWipe(wiped);
+    hookDiskCache();
+    dispatch_async(dispatch_get_main_queue(), ^{ startPolling(); });
     vtlPing(@"ctor");
     [NSURLProtocol registerClass:VTLProxyProtocol.class];
     gProviderClass = objc_getClass("SGLyricsProvider");
