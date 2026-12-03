@@ -52,6 +52,7 @@ static const struct { const char *uuid; uintptr_t slot; } kKnownLists[] = {
     { "9485dd80a0fe3595adabae406bfa1d18", 0x7f1bf0 },   // chroma 1.0.0-beta.3 (str after arrayWithObjects:count: at 0x3edf60)
     { "3bade9db78ff36e29812cf6a64a3da1e", 0x8d25c8 },   // chroma 1.0.0-beta.4 (8 providers, str x0,[x8,#0x5c8] after arrayWithObjects:count: at 0x495ed8)
     { "17783f590de6300da0b51f6be9f5cf6d", 0x99ce38 },   // chroma 1.0.0-beta.6 (str after arrayWithObjects:count: at 0x5121b4; scratch/findlist.py)
+    { "0692b38632f73a7cb6c45b1f5d5f0cce", 0xe37dd8 },   // chroma 1.2.0 (8 providers, str after arrayWithObjects:count: at 0x77c4e4)
 };
 // A build missing from this table is handled by scanForListSlot() below, which finds the slot at runtime.
 
@@ -163,6 +164,10 @@ static NSString *queryParam(NSURL *url, NSString *name) {
         @"lyricsUrl": [NSString stringWithFormat:@"https://%@%@%@", kBiniHost, kTTMLPath, trackID],
         @"duration": @(duration),
         @"timing_type": @"word",
+        // Chroma 1.2.0 throws out results whose track_name / artist_name don't match the query,
+        // so echo back exactly what the marked query asked for.
+        @"track_name": queryParam(url, @"track") ?: @"",
+        @"artist_name": queryParam(url, @"artist") ?: @"",
     }]};
     NSData *data = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
     NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:@"HTTP/1.1"
